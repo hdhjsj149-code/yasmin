@@ -1935,31 +1935,53 @@ def ai_result_is_valid(result):
 
 async def ask_ai_with_fallback(system_prompt, conversation_history, chat_id, chat_type):
     """Gemini -> Groq -> OpenRouter خارج event loop مع حماية الضغط."""
+    trace_started = time.perf_counter()
+    print(f"[TRACE {chat_id}] AI request started")
+
     if not await claim_ai_request(chat_id, chat_type):
+        print(f"[TRACE {chat_id}] AI request rejected by claim_ai_request after {time.perf_counter() - trace_started:.2f}s")
         return None
 
+    semaphore_wait_started = time.perf_counter()
     async with AI_SEMAPHORE:
+        print(f"[TRACE {chat_id}] Semaphore acquired; waited {time.perf_counter() - semaphore_wait_started:.2f}s")
+
         if GEMINI_KEYS:
+            gemini_started = time.perf_counter()
+            print(f"[TRACE {chat_id}] Gemini call started")
             result = await asyncio.to_thread(
                 ask_gemini, system_prompt, conversation_history
             )
-            if ai_result_is_valid(result):
+            gemini_elapsed = time.perf_counter() - gemini_started
+            gemini_valid = ai_result_is_valid(result)
+            print(f"[TRACE {chat_id}] Gemini call finished in {gemini_elapsed:.2f}s; valid={gemini_valid}")
+            if gemini_valid:
+                print(f"[TRACE {chat_id}] AI request completed via Gemini in {time.perf_counter() - trace_started:.2f}s")
                 return result.strip()
 
         print("[FALLBACK] الانتقال إلى Groq...")
+        groq_started = time.perf_counter()
         result = await asyncio.to_thread(
             ask_groq, system_prompt, conversation_history
         )
-        if ai_result_is_valid(result):
+        groq_valid = ai_result_is_valid(result)
+        print(f"[TRACE {chat_id}] Groq call finished in {time.perf_counter() - groq_started:.2f}s; valid={groq_valid}")
+        if groq_valid:
+            print(f"[TRACE {chat_id}] AI request completed via Groq in {time.perf_counter() - trace_started:.2f}s")
             return result.strip()
 
         print("[FALLBACK] الانتقال إلى OpenRouter...")
+        openrouter_started = time.perf_counter()
         result = await asyncio.to_thread(
             ask_openrouter, system_prompt, conversation_history
         )
-        if ai_result_is_valid(result):
+        openrouter_valid = ai_result_is_valid(result)
+        print(f"[TRACE {chat_id}] OpenRouter call finished in {time.perf_counter() - openrouter_started:.2f}s; valid={openrouter_valid}")
+        if openrouter_valid:
+            print(f"[TRACE {chat_id}] AI request completed via OpenRouter in {time.perf_counter() - trace_started:.2f}s")
             return result.strip()
 
+    print(f"[TRACE {chat_id}] All AI providers failed after {time.perf_counter() - trace_started:.2f}s")
     print("[AI] كل خدمات الذكاء الاصطناعي فشلت — تجاهل بصمت.")
     return None
 
@@ -5643,6 +5665,8 @@ Username:
     # AI: Gemini -> Groq -> OpenRouter
     # ========================================================
 
+    ai_pipeline_started = time.perf_counter()
+    print(f"[TRACE {chat_id}] Reached AI pipeline; message_id={update.message.message_id}")
     reply_result = await ask_ai_with_fallback(
         system_prompt,
         conversation_history,
@@ -5746,9 +5770,12 @@ Username:
     # ========================================================
 
     try:
+        send_started = time.perf_counter()
+        print(f"[TRACE {chat_id}] Telegram text send started; AI pipeline elapsed={send_started - ai_pipeline_started:.2f}s")
         await update.message.reply_text(
             reply_result
         )
+        print(f"[TRACE {chat_id}] Telegram text send completed in {time.perf_counter() - send_started:.2f}s; total since AI pipeline={time.perf_counter() - ai_pipeline_started:.2f}s")
 
     except Exception as e:
         print(
