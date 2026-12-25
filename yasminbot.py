@@ -170,7 +170,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     filters,
-    ChatMemberHandler
+    ChatMemberHandler,
+    TypeHandler
 )
 
 
@@ -2105,7 +2106,90 @@ def init_database():
         print(f"[DATABASE ERROR]: {e}")
 
 
+# ============================================================
+# 12-B. Telegram Business / الرد نيابة عن الحساب
+# جداول مستقلة حتى لا تتداخل مع ذاكرة القروبات أو المستخدمين.
+# ============================================================
+
+def init_business_database():
+    with DB_LOCK:
+        conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_connections (
+                connection_id TEXT PRIMARY KEY,
+                owner_user_id INTEGER NOT NULL,
+                owner_chat_id INTEGER,
+                is_enabled INTEGER DEFAULT 0,
+                can_reply INTEGER DEFAULT 0,
+                updated_at TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_settings (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                enabled INTEGER DEFAULT 0,
+                review_mode INTEGER DEFAULT 0,
+                max_replies INTEGER DEFAULT 3,
+                welcome_new INTEGER DEFAULT 1
+            )
+        """)
+        cur.execute("INSERT OR IGNORE INTO biz_settings (id, enabled, review_mode, max_replies, welcome_new) VALUES (1,0,0,3,1)")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_chats (
+                connection_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                title TEXT,
+                enabled INTEGER DEFAULT 1,
+                paused INTEGER DEFAULT 0,
+                reply_count INTEGER DEFAULT 0,
+                last_message_at TEXT,
+                PRIMARY KEY (connection_id, chat_id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection_id TEXT,
+                chat_id INTEGER,
+                kind TEXT,
+                content TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS biz_pending (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                reply_text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+
+def biz_get_settings():
+    with DB_LOCK:
+        conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+        row = conn.execute("SELECT enabled, review_mode, max_replies, welcome_new FROM biz_settings WHERE id=1").fetchone()
+        conn.close()
+    return row or (0, 0, 3, 1)
+
+
 init_database()
+init_business_database()
 init_unknown_game_database()
 _unknown_media_report()
 
@@ -6750,6 +6834,367 @@ __all__ = [
 ]
 
 
+# ============================================================
+# Telegram Business handlers + لوحة المحادثات الشخصية
+# ============================================================
+
+BIZ_URGENT_WORDS = ("عاجل", "ضروري", "طوارئ", "مستعجل", "الحقني", "حصلت مشكلة", "اتصل بي الآن", "اتصل بي هسي")
+BIZ_IMPORTANT_WORDS = ("مبلغ", "تحويل", "حساب", "اتفاق", "عقد", "موعد", "اجتماع", "شكوى", "مشكلة", "طلب رسمي", "عرض سعر", "سعر", "فلوس", "قروش")
+
+
+def _biz_log(connection_id, chat_id, kind, content):
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            conn.execute(
+                "INSERT INTO biz_events (connection_id, chat_id, kind, content, created_at) VALUES (?,?,?,?,?)",
+                (connection_id, chat_id, kind, str(content)[:3000], time.strftime("%Y-%m-%d %H:%M:%S"))
+            )
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        print(f"[BIZ DB LOG ERROR] {e}")
+
+
+async def handle_business_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receives Telegram Business connection and message updates only."""
+    bc = update.business_connection
+    if bc:
+        rights = bc.rights
+        can_reply = bool(getattr(rights, "can_reply", False)) if rights else False
+        try:
+            with DB_LOCK:
+                conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+                conn.execute("""
+                    INSERT INTO biz_connections (connection_id, owner_user_id, owner_chat_id, is_enabled, can_reply, updated_at)
+                    VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(connection_id) DO UPDATE SET
+                        owner_user_id=excluded.owner_user_id,
+                        owner_chat_id=excluded.owner_chat_id,
+                        is_enabled=excluded.is_enabled,
+                        can_reply=excluded.can_reply,
+                        updated_at=excluded.updated_at
+                """, (bc.id, bc.user.id, bc.user_chat_id, int(bool(bc.is_enabled)), int(can_reply), time.strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+                conn.close()
+            _biz_log(bc.id, None, "connection", f"enabled={bc.is_enabled}; can_reply={can_reply}")
+            if bc.is_enabled:
+                try:
+                    await context.bot.send_message(
+                        chat_id=bc.user_chat_id,
+                        text="تم ربط ياسمين بحساب Telegram Business. الرد الآلي ما زال متوقفاً افتراضياً؛ افتح /bizpanel وفعّله بعد مراجعة الإعدادات."
+                    )
+                except Exception as e:
+                    print(f"[BIZ OWNER NOTICE] {e}")
+        except Exception as e:
+            print(f"[BIZ CONNECTION ERROR] {type(e).__name__}: {e}")
+        return
+
+    message = update.business_message
+    if not message or not message.chat or not message.from_user:
+        return
+    if getattr(message, "sender_business_bot", None):
+        return
+    connection_id = message.business_connection_id
+    if not connection_id:
+        return
+
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            owner = conn.execute(
+                "SELECT owner_user_id, owner_chat_id, is_enabled, can_reply FROM biz_connections WHERE connection_id=?",
+                (connection_id,)
+            ).fetchone()
+            conn.close()
+        if not owner:
+            _biz_log(connection_id, message.chat_id, "ignored", "unknown connection")
+            return
+        owner_user_id, owner_chat_id, connection_enabled, can_reply = owner
+
+        # أي رسالة يرسلها صاحب الحساب بنفسه توقف ياسمين في هذه المحادثة.
+        if message.from_user.id == owner_user_id:
+            with DB_LOCK:
+                conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+                conn.execute("""
+                    INSERT INTO biz_chats (connection_id, chat_id, title, enabled, paused, reply_count, last_message_at)
+                    VALUES (?,?,?,1,1,0,?)
+                    ON CONFLICT(connection_id, chat_id) DO UPDATE SET paused=1, reply_count=0, last_message_at=excluded.last_message_at
+                """, (connection_id, message.chat_id, (getattr(message.chat, "title", None) or " ".join(filter(None, [getattr(message.chat, "first_name", None), getattr(message.chat, "last_name", None)])) or str(message.chat_id)), time.strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+                conn.close()
+            _biz_log(connection_id, message.chat_id, "owner_intervention", "paused until manually resumed")
+            return
+
+        text_in = (message.text or message.caption or "").strip()
+        if not text_in:
+            return
+
+        enabled, review_mode, max_replies, welcome_new = biz_get_settings()
+        if not enabled or not connection_enabled or not can_reply:
+            return
+
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            row = conn.execute(
+                "SELECT enabled, paused, reply_count FROM biz_chats WHERE connection_id=? AND chat_id=?",
+                (connection_id, message.chat_id)
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO biz_chats (connection_id, chat_id, title, enabled, paused, reply_count, last_message_at) VALUES (?,?,?,?,0,0,?)",
+                    (connection_id, message.chat_id, (getattr(message.chat, "title", None) or " ".join(filter(None, [getattr(message.chat, "first_name", None), getattr(message.chat, "last_name", None)])) or str(message.chat_id)), int(bool(welcome_new)), time.strftime("%Y-%m-%d %H:%M:%S"))
+                )
+                chat_enabled, paused, reply_count = int(bool(welcome_new)), 0, 0
+            else:
+                chat_enabled, paused, reply_count = row
+                conn.execute("UPDATE biz_chats SET last_message_at=? WHERE connection_id=? AND chat_id=?", (time.strftime("%Y-%m-%d %H:%M:%S"), connection_id, message.chat_id))
+            conn.commit()
+            conn.close()
+
+        if not chat_enabled or paused or reply_count >= int(max_replies):
+            return
+
+        lowered = text_in.lower()
+        category = "urgent" if any(w in lowered for w in BIZ_URGENT_WORDS) else ("important" if any(w in lowered for w in BIZ_IMPORTANT_WORDS) else "normal")
+        if category != "normal":
+            _biz_log(connection_id, message.chat_id, category, text_in)
+            if owner_chat_id:
+                try:
+                    prefix = "🚨 رسالة عاجلة تحتاج تدخلك" if category == "urgent" else "📌 رسالة مهمة تحتاج مراجعتك"
+                    await context.bot.send_message(chat_id=owner_chat_id, text=f"{prefix}\nالمحادثة: {(getattr(message.chat, "title", None) or " ".join(filter(None, [getattr(message.chat, "first_name", None), getattr(message.chat, "last_name", None)])) or str(message.chat_id))}\nالرسالة: {text_in[:2500]}\n\nياسمين لم ترد تلقائياً حفاظاً على عدم اتخاذ قرار نيابةً عنك.")
+                except Exception as e:
+                    print(f"[BIZ ALERT ERROR] {e}")
+            return
+
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            rows = conn.execute(
+                "SELECT role, content FROM biz_memory WHERE connection_id=? AND chat_id=? ORDER BY id DESC LIMIT 12",
+                (connection_id, message.chat_id)
+            ).fetchall()
+            conn.execute(
+                "INSERT INTO biz_memory (connection_id, chat_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                (connection_id, message.chat_id, "user", text_in, time.strftime("%Y-%m-%d %H:%M:%S"))
+            )
+            conn.commit()
+            conn.close()
+        history = "\n".join([f"{'الطرف الآخر' if r == 'user' else 'ياسمين'}: {c}" for r, c in reversed(rows)] + [f"الطرف الآخر: {text_in}"])
+        business_prompt = """
+أنتِ ياسمين، المساعدة الذكية التي ترد نيابةً عن صاحب حساب Telegram عند تفعيل ذلك.
+كوني واضحة وطبيعية ومختصرة وبلهجة سودانية مهذبة تناسب محادثة شخصية أو مهنية.
+لا تدّعي أنك صاحب الحساب ولا تقولي إنك هو. إذا سُئلتِ، وضحي أنك ياسمين المساعدة الرقمية وتردين نيابةً عنه.
+لا تختلقي معلومات أو مواعيد أو انشغالاً أو موافقات أو أسعاراً أو وعوداً. لا تتخذي قرارات مالية أو قانونية أو شخصية ولا تكشفي أي معلومات خاصة عن صاحب الحساب.
+إذا احتاج الرد معلومة أو قراراً من صاحب الحساب، قولي باختصار إن الرسالة ستحتاج مراجعته، ولا تعطي التزاماً نيابةً عنه.
+لا تستخدمي الإيموجي إلا نادراً. لا تستخدمي شخصية المناكفة الخاصة بالقروبات في هذه المحادثات.
+"""
+        try:
+            answer = await ask_ai_with_fallback(business_prompt, history, message.chat_id, "private")
+        except Exception as e:
+            print(f"[BIZ AI ERROR] {type(e).__name__}: {e}")
+            return
+        if not answer:
+            return
+        answer = answer.strip()[:4000]
+
+        if review_mode:
+            with DB_LOCK:
+                conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+                cur = conn.execute(
+                    "INSERT INTO biz_pending (connection_id, chat_id, reply_text, created_at) VALUES (?,?,?,?)",
+                    (connection_id, message.chat_id, answer, time.strftime("%Y-%m-%d %H:%M:%S"))
+                )
+                pending_id = cur.lastrowid
+                conn.commit()
+                conn.close()
+            if owner_chat_id:
+                await context.bot.send_message(
+                    chat_id=owner_chat_id,
+                    text=f"📝 رد ياسمين المقترح للمحادثة {(getattr(message.chat, "title", None) or " ".join(filter(None, [getattr(message.chat, "first_name", None), getattr(message.chat, "last_name", None)])) or str(message.chat_id))}:\n\n{answer}",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إرسال", callback_data=f"biz:approve:{pending_id}"), InlineKeyboardButton("رفض", callback_data=f"biz:reject:{pending_id}")]])
+                )
+            _biz_log(connection_id, message.chat_id, "awaiting_review", answer)
+            return
+
+        await context.bot.send_message(
+            chat_id=message.chat_id,
+            text=answer,
+            business_connection_id=connection_id
+        )
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            conn.execute(
+                "INSERT INTO biz_memory (connection_id, chat_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                (connection_id, message.chat_id, "assistant", answer, time.strftime("%Y-%m-%d %H:%M:%S"))
+            )
+            conn.execute(
+                "UPDATE biz_chats SET reply_count=reply_count+1, paused=CASE WHEN reply_count+1 >= ? THEN 1 ELSE paused END WHERE connection_id=? AND chat_id=?",
+                (int(max_replies), connection_id, message.chat_id)
+            )
+            conn.commit()
+            conn.close()
+        _biz_log(connection_id, message.chat_id, "sent", answer)
+        print(f"[BIZ REPLY] chat={message.chat_id}; count updated")
+    except Exception as e:
+        print(f"[BIZ HANDLER ERROR] {type(e).__name__}: {e}")
+
+
+async def biz_panel_command(update, context):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID or not update.message:
+        return
+    await show_biz_panel(update.message, context)
+
+
+async def show_biz_panel(message, context, edit=False):
+    enabled, review_mode, max_replies, welcome_new = biz_get_settings()
+    with DB_LOCK:
+        conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+        connections = conn.execute("SELECT connection_id, is_enabled, can_reply FROM biz_connections ORDER BY updated_at DESC").fetchall()
+        chats = conn.execute("SELECT COUNT(*), SUM(CASE WHEN paused=1 THEN 1 ELSE 0 END) FROM biz_chats").fetchone()
+        pending = conn.execute("SELECT COUNT(*) FROM biz_pending").fetchone()[0]
+        conn.close()
+    status = "شغال" if enabled else "متوقف"
+    text_panel = (
+        "لوحة المحادثات الشخصية – ياسمين\n\n"
+        f"التشغيل العام: {status}\n"
+        f"وضع المراجعة قبل الإرسال: {'مفعل' if review_mode else 'متوقف'}\n"
+        f"الحد الأقصى لكل محادثة: {max_replies} ردود\n"
+        f"استقبال الأشخاص الجدد: {'مفعل' if welcome_new else 'متوقف'}\n"
+        f"المحادثات المسجلة: {chats[0] or 0} | المتوقفة يدوياً: {chats[1] or 0}\n"
+        f"ردود تنتظر المراجعة: {pending}\n"
+        f"الحسابات المرتبطة: {len(connections)}\n\n"
+        "ملاحظة: إرسال رسالتك بنفسك يوقف ياسمين في تلك المحادثة. الرسائل المهمة والعاجلة تُرفع إليك ولا ترد عليها تلقائياً."
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("إيقاف عام" if enabled else "تشغيل عام", callback_data="biz:global")],
+        [InlineKeyboardButton("تفعيل/إيقاف المراجعة", callback_data="biz:review")],
+        [InlineKeyboardButton("تقليل الحد −", callback_data="biz:maxminus"), InlineKeyboardButton("زيادة الحد +", callback_data="biz:maxplus")],
+        [InlineKeyboardButton("الأشخاص الجدد", callback_data="biz:newtoggle")],
+        [InlineKeyboardButton("المحادثات", callback_data="biz:chats"), InlineKeyboardButton("الردود المعلقة", callback_data="biz:pending")],
+        [InlineKeyboardButton("تحديث", callback_data="biz:home")]
+    ])
+    if edit:
+        await message.edit_text(text_panel, reply_markup=keyboard)
+    else:
+        await message.reply_text(text_panel, reply_markup=keyboard)
+
+
+async def biz_panel_callback(update, context):
+    q = update.callback_query
+    if not q:
+        return
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("غير مصرح", show_alert=True)
+        return
+    await q.answer()
+    data = q.data or ""
+    if data in ("biz:home", "biz:global", "biz:review", "biz:maxplus", "biz:maxminus", "biz:newtoggle"):
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            if data == "biz:global":
+                conn.execute("UPDATE biz_settings SET enabled=CASE WHEN enabled=1 THEN 0 ELSE 1 END WHERE id=1")
+            elif data == "biz:review":
+                conn.execute("UPDATE biz_settings SET review_mode=CASE WHEN review_mode=1 THEN 0 ELSE 1 END WHERE id=1")
+            elif data == "biz:maxplus":
+                conn.execute("UPDATE biz_settings SET max_replies=MIN(max_replies+1,20) WHERE id=1")
+            elif data == "biz:maxminus":
+                conn.execute("UPDATE biz_settings SET max_replies=MAX(max_replies-1,1) WHERE id=1")
+            elif data == "biz:newtoggle":
+                conn.execute("UPDATE biz_settings SET welcome_new=CASE WHEN welcome_new=1 THEN 0 ELSE 1 END WHERE id=1")
+            conn.commit()
+            conn.close()
+        await show_biz_panel(q.message, context, edit=True)
+        return
+    if data == "biz:chats":
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            rows = conn.execute("SELECT connection_id, chat_id, title, enabled, paused, reply_count FROM biz_chats ORDER BY last_message_at DESC LIMIT 20").fetchall()
+            conn.close()
+        buttons=[]
+        lines=["المحادثات الشخصية (آخر 20):\n"]
+        for cid, chat_id, title, en, paused, count in rows:
+            state = "متوقفة" if paused or not en else f"نشطة – {count} ردود"
+            lines.append(f"• {title or chat_id}: {state}")
+            buttons.append([InlineKeyboardButton(f"استئناف {str(title or chat_id)[:20]}" if paused or not en else f"إيقاف {str(title or chat_id)[:20]}", callback_data=f"biz:togglechat:{cid}:{chat_id}")])
+        buttons.append([InlineKeyboardButton("رجوع", callback_data="biz:home")])
+        await q.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+        return
+    if data.startswith("biz:togglechat:"):
+        parts=data.split(":",3)
+        if len(parts)==4:
+            cid, chat_id=parts[2], int(parts[3])
+            with DB_LOCK:
+                conn=sqlite3.connect(DATABASE_FILE, timeout=15)
+                row=conn.execute("SELECT enabled, paused FROM biz_chats WHERE connection_id=? AND chat_id=?",(cid,chat_id)).fetchone()
+                if row:
+                    should_resume = bool(row[1] or not row[0])
+                    conn.execute("UPDATE biz_chats SET enabled=?, paused=?, reply_count=0 WHERE connection_id=? AND chat_id=?",(1 if should_resume else 0,0 if should_resume else 1,cid,chat_id))
+                conn.commit(); conn.close()
+        # إعادة عرض قائمة المحادثات بعد تغيير الحالة
+        with DB_LOCK:
+            conn = sqlite3.connect(DATABASE_FILE, timeout=15)
+            rows = conn.execute("SELECT connection_id, chat_id, title, enabled, paused, reply_count FROM biz_chats ORDER BY last_message_at DESC LIMIT 20").fetchall()
+            conn.close()
+        buttons=[]
+        lines=["المحادثات الشخصية (آخر 20):\n"]
+        for cid2, chat_id2, title2, en2, paused2, count2 in rows:
+            state2 = "متوقفة" if paused2 or not en2 else f"نشطة – {count2} ردود"
+            lines.append(f"• {title2 or chat_id2}: {state2}")
+            buttons.append([InlineKeyboardButton(f"استئناف {str(title2 or chat_id2)[:20]}" if paused2 or not en2 else f"إيقاف {str(title2 or chat_id2)[:20]}", callback_data=f"biz:togglechat:{cid2}:{chat_id2}")])
+        buttons.append([InlineKeyboardButton("رجوع", callback_data="biz:home")])
+        await q.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+        return
+    if data == "biz:pending":
+        with DB_LOCK:
+            conn=sqlite3.connect(DATABASE_FILE, timeout=15)
+            rows=conn.execute("SELECT id, chat_id, reply_text FROM biz_pending ORDER BY id DESC LIMIT 10").fetchall()
+            conn.close()
+        if not rows:
+            await q.edit_message_text("ما في ردود معلقة حالياً.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع",callback_data="biz:home")]]))
+            return
+        buttons=[]
+        lines=["الردود المعلقة:\n"]
+        for pid, chat_id, reply in rows:
+            lines.append(f"#{pid} | المحادثة {chat_id}\n{reply[:500]}\n")
+            buttons.append([InlineKeyboardButton(f"إرسال #{pid}",callback_data=f"biz:approve:{pid}"),InlineKeyboardButton(f"رفض #{pid}",callback_data=f"biz:reject:{pid}")])
+        buttons.append([InlineKeyboardButton("رجوع",callback_data="biz:home")])
+        await q.edit_message_text("\n".join(lines),reply_markup=InlineKeyboardMarkup(buttons))
+        return
+    if data.startswith("biz:approve:") or data.startswith("biz:reject:"):
+        approve=data.startswith("biz:approve:")
+        pending_id=int(data.rsplit(":",1)[1])
+        with DB_LOCK:
+            conn=sqlite3.connect(DATABASE_FILE, timeout=15)
+            row=conn.execute("SELECT connection_id, chat_id, reply_text FROM biz_pending WHERE id=?",(pending_id,)).fetchone()
+            conn.close()
+        if not row:
+            await q.edit_message_text("الرد ده اتعالج أو ما موجود.")
+            return
+        cid, chat_id, reply=row
+        if approve:
+            try:
+                await context.bot.send_message(chat_id=chat_id,text=reply,business_connection_id=cid)
+                _, _, max_replies_now, _ = biz_get_settings()
+                with DB_LOCK:
+                    conn=sqlite3.connect(DATABASE_FILE, timeout=15)
+                    conn.execute("INSERT INTO biz_memory (connection_id,chat_id,role,content,created_at) VALUES (?,?,?,?,?)",(cid,chat_id,"assistant",reply,time.strftime("%Y-%m-%d %H:%M:%S")))
+                    conn.execute("UPDATE biz_chats SET reply_count=reply_count+1, paused=CASE WHEN reply_count+1 >= ? THEN 1 ELSE paused END WHERE connection_id=? AND chat_id=?",(int(max_replies_now),cid,chat_id))
+                    conn.commit(); conn.close()
+                result="تم إرسال الرد."
+            except Exception as e:
+                result=f"فشل الإرسال: {type(e).__name__}: {e}"
+                await q.edit_message_text(result)
+                return
+        else:
+            result="تم رفض الرد."
+        with DB_LOCK:
+            conn=sqlite3.connect(DATABASE_FILE, timeout=15)
+            conn.execute("DELETE FROM biz_pending WHERE id=?",(pending_id,))
+            conn.commit(); conn.close()
+        await q.edit_message_text(result,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("لوحة المحادثات",callback_data="biz:home")]]))
+        return
+
+
 if __name__ == "__main__":
     print("========================================")
     print("        YASMIN BOT STARTING")
@@ -6774,6 +7219,7 @@ if __name__ == "__main__":
     print("        Group Approval: ENABLED")
     print("        Contact Admin: ENABLED")
     print("        Ahmed Panel: ENABLED")
+    print("        Telegram Business Replies: AVAILABLE (OFF by default)")
     print("        PDF Logs: ENABLED")
     print(f"        Max Concurrent AI: {MAX_CONCURRENT_AI_REQUESTS}")
     print(f"        Group AI Cooldown: {GROUP_AI_COOLDOWN_SECONDS}s")
@@ -6951,6 +7397,14 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("broadcast", broadcast_command))
 
     # ========================================================
+    # Telegram Business: رسائل الحساب المتصل مستقلة عن رسائل البوت العادية
+    # ========================================================
+
+    app.add_handler(CommandHandler("bizpanel", biz_panel_command))
+    app.add_handler(CallbackQueryHandler(biz_panel_callback, pattern=r"^biz:"))
+    app.add_handler(TypeHandler(Update, handle_business_update), group=1)
+
+    # ========================================================
     # الرسائل العادية
     # ========================================================
 
@@ -6969,5 +7423,6 @@ if __name__ == "__main__":
     print("[BOT] Yasmin is running...")
 
     app.run_polling(
-        drop_pending_updates=True
+        drop_pending_updates=True,
+        allowed_updates=Update.ALL_TYPES
     )
